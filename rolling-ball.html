@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Rolling Ball — 좌표 & 속도 실시간 표시</title>
+  <style>
+    :root {
+      --bg: #0f1724;
+      --panel: rgba(255,255,255,0.06);
+      --accent: #60a5fa;
+      --text: #e6eef8;
+    }
+    html,body { height:100%; margin:0; font-family:Inter, system-ui, -apple-system, "Noto Sans KR", sans-serif; background:var(--bg); color:var(--text); }
+    .wrap { display:flex; gap:16px; align-items:flex-start; padding:20px; box-sizing:border-box; }
+    canvas { background: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); border-radius:12px; box-shadow: 0 6px 20px rgba(0,0,0,0.6); }
+    .controls {
+      width:320px;
+      background:var(--panel);
+      padding:16px;
+      border-radius:12px;
+      color:var(--text);
+      box-shadow: 0 6px 20px rgba(0,0,0,0.5);
+      line-height:1.4;
+    }
+    .controls h3 { margin:0 0 8px 0; font-size:18px; color:var(--accent); }
+    .row { margin-bottom:10px; }
+    label { display:block; font-size:13px; color:rgba(230,238,248,0.85); margin-bottom:6px; }
+    input[type=range] { width:100%; }
+    .value { float:right; color:#cfe9ff; font-weight:600; }
+    .btn { display:inline-block; padding:8px 12px; border-radius:8px; background:#111827; color:var(--accent); border:1px solid rgba(96,165,250,0.15); cursor:pointer; }
+    .footer { margin-top:12px; font-size:13px; color:rgba(230,238,248,0.65); }
+    .overlay-metrics {
+      position: absolute;
+      left: 32px;
+      top: 28px;
+      font-family: Menlo, Monaco, monospace;
+      background: rgba(10,12,16,0.55);
+      padding:8px 12px;
+      border-radius:8px;
+      color:#dbeafe;
+      font-size:13px;
+      backdrop-filter: blur(4px);
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div style="position:relative;">
+      <canvas id="c" width="900" height="600"></canvas>
+      <div id="metrics" class="overlay-metrics">
+        <div id="m-pos">x: 0.00, y: 0.00</div>
+        <div id="m-vel">vx: 0.00, vy: 0.00</div>
+        <div id="m-speed">speed: 0.00</div>
+        <div id="m-time">fps: 0</div>
+      </div>
+    </div>
+
+    <div class="controls">
+      <h3>Physics controls</h3>
+
+      <div class="row">
+        <label>Gravity <span id="gVal" class="value">1200</span></label>
+        <input id="gravity" type="range" min="0" max="3000" step="10" value="1200">
+      </div>
+
+      <div class="row">
+        <label>Horizontal Friction (ground) <span id="frVal" class="value">0.92</span></label>
+        <input id="friction" type="range" min="0.5" max="0.999" step="0.001" value="0.92">
+      </div>
+
+      <div class="row">
+        <label>Bounce (elasticity) <span id="bnVal" class="value">0.75</span></label>
+        <input id="bounce" type="range" min="0" max="1" step="0.01" value="0.75">
+      </div>
+
+      <div class="row">
+        <label>Ball radius <span id="radVal" class="value">28</span></label>
+        <input id="radius" type="range" min="8" max="120" value="28">
+      </div>
+
+      <div class="row">
+        <label>Air drag (damping) <span id="dragVal" class="value">0.998</span></label>
+        <input id="drag" type="range" min="0.9" max="0.9999" step="0.0001" value="0.998">
+      </div>
+
+      <div style="margin-top:10px;">
+        <button id="resetBtn" class="btn">Reset ball</button>
+        <button id="toggleTrail" class="btn" style="margin-left:8px;">Toggle trail</button>
+      </div>
+
+      <div class="footer">
+        클릭하고 드래그로 공을 잡아 던질 수 있습니다. (모바일은 터치) <br>
+        좌표는 캔버스 좌표계(왼쪽상단 0,0) 기준입니다.
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // ——— 기본 세팅 ———
+    const canvas = document.getElementById('c');
+    const ctx = canvas.getContext('2d');
+
+    // HiDPI 대응
+    function resizeCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvas.getBoundingClientRect();
+      canvas.width = Math.round(rect.width * dpr);
+      canvas.height = Math.round(rect.height * dpr);
+      canvas.style.width = rect.width + 'px';
+      canvas.style.height = rect.height + 'px';
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    }
+
+    // 초기 크기 (CSS로 지정했음)
+    canvas.width = 900;
+    canvas.height = 600;
+
+    // 물리 파라미터 (픽셀/초^2, 픽셀/초 등으로 동작)
+    let params = {
+      gravity: 1200,      // px / s^2
+      friction: 0.92,     // ground horizontal friction when rolling
+      bounce: 0.75,       // coefficient of restitution
+      radius: 28,
+      drag: 0.998         // air damping per frame
+    };
+
+    // 공 상태
+    let ball = {
+      x: 140,
+      y: 80,
+      vx: 300,   // px / s
+      vy: 0,
+      r: params.radius,
+      color: '#FFB86B'
+    };
+
+    // 타이밍
+    let lastTime = performance.now();
+    let frameCount = 0;
+    let fps = 0;
+    let showTrail = false;
+    let trail = [];
+
+    // DOM Metric Elements
+    const elPos = document.getElementById('m-pos');
+    const elVel = document.getElementById('m-vel');
+    const elSpeed = document.getElementById('m-speed');
+    const elTime = document.getElementById('m-time');
+
+    // 컨트롤 엘리먼트 바인딩
+    function bindControl(id, paramKey, displayId, parseFn = v => parseFloat(v)) {
+      const el = document.getElementById(id);
+      const disp = document.getElementById(displayId);
+      el.addEventListener('input', e => {
+        params[paramKey] = parseFn(e.target.value);
+        disp.textContent = e.target.value;
+        if (paramKey === 'radius') ball.r = params.radius;
+      });
+      disp.textContent = el.value;
+    }
+
+    bindControl('gravity','gravity','gVal', v => parseFloat(v));
+    bindControl('friction','friction','frVal', v => parseFloat(v));
+    bindControl('bounce','bounce','bnVal', v => parseFloat(v));
+    bindControl('radius','radius','radVal', v => parseFloat(v));
+    bindControl('drag','drag','dragVal', v => parseFloat(v));
+
+    document.getElementById('resetBtn').onclick = () => {
+      ball.x = 140; ball.y = 80; ball.vx = 300; ball.vy = 0; trail = [];
+    };
+    document.getElementById('toggleTrail').onclick = () => { showTrail = !showTrail; trail = []; };
+
+    // 캔버스 리사이즈 (처음과 창크기 변경시)
+    function fitCanvas() {
+      // set desired CSS size first
+      canvas.style.width = '900px';
+      canvas.style.height = '600px';
+      // then scale for DPR
+      resizeCanvas();
+    }
+    fitCanvas();
+    window.addEventListener('resize', fitCanvas);
+
+    // 물리 업데이트 (고전 역학 단순 모델)
+    function updatePhysics(dt) {
+      // dt in seconds
+      // apply gravity
+      ball.vy += params.gravity * dt;
+
+      // air drag (damping)
+      ball.vx *= Math.pow(params.drag, dt * 60);
+      ball.vy *= Math.pow(params.drag, dt * 60);
+
+      // position update
+      ball.x += ball.vx * dt;
+      ball.y += ball.vy * dt;
+
+      // collision with floor
+      const groundY = canvas.height / (window.devicePixelRatio || 1) - ball.r - 10; // 10px bottom margin
+      if (ball.y > groundY) {
+        ball.y = groundY;
+        // reverse vy with elasticity
+        ball.vy = -Math.abs(ball.vy) * params.bounce;
+        // apply rolling friction to vx when on ground
+        ball.vx *= params.friction;
+        // if vy small, set to 0 to come to rest
+        if (Math.abs(ball.vy) < 20) ball.vy = 0;
+      }
+
+      // collision with walls (left/right)
+      const rightEdge = canvas.width / (window.devicePixelRatio || 1) - ball.r - 10;
+      const leftEdge = 10 + ball.r;
+      if (ball.x > rightEdge) {
+        ball.x = rightEdge;
+        ball.vx = -Math.abs(ball.vx) * params.bounce;
+      } else if (ball.x < leftEdge) {
+        ball.x = leftEdge;
+        ball.vx = Math.abs(ball.vx) * params.bounce;
+      }
+
+      // record trail
+      if (showTrail) {
+        trail.push({x: ball.x, y: ball.y, a: 1.0});
+        if (trail.length > 120) trail.shift();
+      }
+    }
+
+    // 그리기
+    function draw() {
+      const w = canvas.width / (window.devicePixelRatio || 1);
+      const h = canvas.height / (window.devicePixelRatio || 1);
+
+      // 배경
+      ctx.clearRect(0,0,w,h);
+      // ground line
+      ctx.fillStyle = '#071029';
+      ctx.fillRect(0, h-80, w, 80);
+
+      // trail
+      if (showTrail && trail.length) {
+        for (let i=0;i<trail.length;i++){
+          const t = trail[i];
+          const alpha = i / trail.length;
+          ctx.beginPath();
+          ctx.fillStyle = `rgba(255,184,107,${alpha*0.6})`;
+          ctx.arc(t.x, t.y, Math.max(2, params.radius * (0.25 * alpha)), 0, Math.PI*2);
+          ctx.fill();
+        }
+      }
+
+      // ball (simple shading)
+      const grd = ctx.createRadialGradient(ball.x - ball.r*0.3, ball.y - ball.r*0.4, ball.r*0.1, ball.x, ball.y, ball.r);
+      grd.addColorStop(0, '#fff7e8');
+      grd.addColorStop(0.15, '#ffd7a3');
+      grd.addColorStop(1, '#ffb86b');
+
+      ctx.beginPath();
+      ctx.fillStyle = grd;
+      ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI*2);
+      ctx.fill();
+
+      // shadow
+      const shadowY = h - 40;
+      const shadowScale = Math.max(0.2, 1 - (ball.y / h));
+      ctx.beginPath();
+      ctx.ellipse(ball.x, shadowY, ball.r * 0.9 * shadowScale, ball.r * 0.35 * shadowScale, 0, 0, Math.PI*2);
+      ctx.fillStyle = 'rgba(0,0,0,0.25)';
+      ctx.fill();
+
+      // coordinate axes or grid (optional)
+      ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+      ctx.lineWidth = 1;
+      for (let gx=0; gx<w; gx+=100) {
+        ctx.beginPath();
+        ctx.moveTo(gx,0); ctx.lineTo(gx,h-80); ctx.stroke();
+      }
+      for (let gy=0; gy<h-80; gy+=100) {
+        ctx.beginPath();
+        ctx.moveTo(0,gy); ctx.lineTo(w,gy); ctx.stroke();
+      }
+    }
+
+    // 메트릭 업데이트 (DOM)
+    function updateMetrics(dt) {
+      elPos.textContent = `x: ${ball.x.toFixed(2)}, y: ${ball.y.toFixed(2)}`;
+      elVel.textContent = `vx: ${ball.vx.toFixed(2)}, vy: ${ball.vy.toFixed(2)}`;
+      const speed = Math.sqrt(ball.vx*ball.vx + ball.vy*ball.vy);
+      elSpeed.textContent = `speed: ${speed.toFixed(2)}`;
+      elTime.textContent = `fps: ${Math.round(fps)}`;
+    }
+
+    // 애니메이션 루프
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastTime) / 1000); // dt clamp to avoid giant jumps
+      frameCount++;
+      if (now - lastTime >= 1000) {
+        fps = (frameCount * 1000) / (now - (lastTime - (now - lastTime)));
+        frameCount = 0;
+      }
+
+      updatePhysics(dt);
+      draw();
+      updateMetrics(dt);
+
+      lastTime = now;
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame((t) => { lastTime = t; loop(t); });
+
+    // 마우스/터치로 공 잡아 던지기
+    let dragging = false;
+    let dragStart = null;
+    const rect = () => canvas.getBoundingClientRect();
+
+    function toCanvasCoords(clientX, clientY){
+      const r = rect();
+      const scale = (window.devicePixelRatio || 1);
+      return {
+        x: (clientX - r.left),
+        y: (clientY - r.top)
+      };
+    }
+
+    canvas.addEventListener('pointerdown', e => {
+      const p = toCanvasCoords(e.clientX, e.clientY);
+      const dx = p.x - ball.x;
+      const dy = p.y - ball.y;
+      if (Math.hypot(dx,dy) <= ball.r + 6) {
+        dragging = true;
+        dragStart = {x: p.x, y: p.y, t: performance.now()};
+        ball.vx = 0; ball.vy = 0; // freeze while dragging
+      }
+    });
+
+    canvas.addEventListener('pointermove', e => {
+      if (!dragging) return;
+      const p = toCanvasCoords(e.clientX, e.clientY);
+      ball.x = p.x;
+      ball.y = p.y;
+    });
+
+    canvas.addEventListener('pointerup', e => {
+      if (!dragging) return;
+      const p = toCanvasCoords(e.clientX, e.clientY);
+      const dt = (performance.now() - dragStart.t) / 1000;
+      // velocity based on drag distance / short time (scale factor)
+      const vx = (p.x - dragStart.x) / Math.max(0.02, dt);
+      const vy = (p.y - dragStart.y) / Math.max(0.02, dt);
+      // set ball velocity (invert vy because screen y grows down)
+      ball.vx = vx * 1.2;
+      ball.vy = vy * 1.2;
+      dragging = false;
+      dragStart = null;
+    });
+
+    // 모바일 터치 지원 (pointer events already cover touches)
+    // 끝
+  </script>
+</body>
+</html>
